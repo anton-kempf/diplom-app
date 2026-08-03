@@ -80,6 +80,17 @@ workflow публикует отдельный тег версии, наприм
 workflow дожидается готовности Deployment, затем проверяет `/healthz` и версию
 на главной странице.
 
+## Релиз
+
+Версия [`v1.0.0`](https://github.com/anton-kempf/diplom-app/releases/tag/v1.0.0)
+опубликована в образе
+`cr.yandex/crpblr19glrhtb26f49r/diplom-app:v1.0.0` и развёрнута по адресу
+[http://app.81.26.181.130.sslip.io](http://app.81.26.181.130.sslip.io).
+
+[Релизный запуск GitHub Actions](https://github.com/anton-kempf/diplom-app/actions/runs/30832796449)
+включает тест контейнера, публикацию образа, обновление Deployment и проверку
+приложения через внешний ingress.
+
 ## Настройки GitHub Actions
 
 | Тип | Имя | Назначение |
