@@ -1,0 +1,222 @@
+name: Application CI/CD
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diplom-app-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: cr.yandex
+  IMAGE_NAME: diplom-app
+
+jobs:
+  test:
+    name: Static and container tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Static checks
+        run: make check
+
+      - name: Build and test container
+        env:
+          VERSION: ci-${{ github.sha }}
+        run: make test VERSION="$VERSION" IMAGE=diplom-app:test
+
+  publish:
+    name: Publish image
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      YC_REGISTRY_ID: ${{ vars.YC_REGISTRY_ID }}
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Validate registry configuration
+        shell: bash
+        env:
+          YC_REGISTRY_KEY_JSON: ${{ secrets.YC_REGISTRY_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          [[ -n "${YC_REGISTRY_ID:-}" ]] || {
+            echo 'Repository variable YC_REGISTRY_ID is not configured' >&2
+            exit 1
+          }
+          [[ -n "${YC_REGISTRY_KEY_JSON:-}" ]] || {
+            echo 'Repository secret YC_REGISTRY_KEY_JSON is not configured' >&2
+            exit 1
+          }
+
+      - name: Log in to Yandex Container Registry
+        shell: bash
+        env:
+          YC_REGISTRY_KEY_JSON: ${{ secrets.YC_REGISTRY_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$YC_REGISTRY_KEY_JSON" \
+            | docker login --username json_key --password-stdin "$REGISTRY"
+
+      - name: Build and publish tags
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          image="${REGISTRY}/${YC_REGISTRY_ID}/${IMAGE_NAME}"
+          sha_tag="sha-${GITHUB_SHA}"
+          sha_image="${image}:${sha_tag}"
+          deploy_image="$sha_image"
+          source_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          build_version="$sha_tag"
+          release_image=''
+          build_tags=(--tag "$sha_image")
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            # Release tag also becomes a Kubernetes label: max 63 characters,
+            # alphanumeric first/last character.
+            tag_pattern='^v([0-9A-Za-z_.-]{0,61}[0-9A-Za-z])?$'
+            if [[ ! "$GITHUB_REF_NAME" =~ $tag_pattern ]]; then
+              echo "Git tag is not a valid image tag: ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+            build_version="$GITHUB_REF_NAME"
+            release_image="${image}:${GITHUB_REF_NAME}"
+            deploy_image="$release_image"
+            build_tags=(--tag "$release_image")
+
+            # A release must come from a commit whose immutable SHA image was
+            # already published. Do not rebuild or overwrite that SHA tag with
+            # different APP_VERSION content.
+            docker manifest inspect "$sha_image" >/dev/null || {
+              echo "Immutable image is missing: ${sha_image}" >&2
+              echo 'Push the release commit to main before creating its tag.' >&2
+              exit 1
+            }
+          fi
+
+          docker build \
+            --build-arg "APP_VERSION=${build_version}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${source_url}" \
+            "${build_tags[@]}" \
+            .
+          if [[ -n "$release_image" ]]; then
+            docker push "$release_image"
+          else
+            docker push "$sha_image"
+
+            if [[ "$GITHUB_REF" == 'refs/heads/main' ]]; then
+              docker tag "$sha_image" "${image}:latest"
+              docker push "${image}:latest"
+            fi
+          fi
+
+          echo "image=${deploy_image}" >> "$GITHUB_OUTPUT"
+
+      - name: Log out from registry
+        if: always()
+        run: docker logout "$REGISTRY" || true
+
+  deploy:
+    name: Deploy release to Kubernetes
+    if: >-
+      github.repository == 'anton-kempf/diplom-app' &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    environment: production
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - diplom-deploy
+    timeout-minutes: 10
+    env:
+      KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+      DEPLOY_IMAGE: ${{ needs.publish.outputs.image }}
+    steps:
+      - name: Deploy release image
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "${KUBE_CONFIG_B64:-}" ]] || {
+            echo 'Production environment secret KUBE_CONFIG_B64 is not configured' >&2
+            exit 1
+          }
+          for command_name in kubectl jq curl; do
+            command -v "$command_name" >/dev/null || {
+              echo "$command_name is not available on the runner" >&2
+              exit 1
+            }
+          done
+
+          kubeconfig=$(mktemp)
+          trap 'rm -f "$kubeconfig"' EXIT
+          chmod 600 "$kubeconfig"
+          printf '%s' "$KUBE_CONFIG_B64" | base64 --decode > "$kubeconfig"
+
+          deployment_patch=$(jq -cn \
+            --arg image "$DEPLOY_IMAGE" \
+            --arg version "$GITHUB_REF_NAME" '
+              {
+                metadata: {
+                  labels: {"app.kubernetes.io/version": $version}
+                },
+                spec: {
+                  template: {
+                    metadata: {
+                      labels: {"app.kubernetes.io/version": $version}
+                    },
+                    spec: {
+                      containers: [{name: "app", image: $image}]
+                    }
+                  }
+                }
+              }
+            ')
+
+          kubectl --kubeconfig "$kubeconfig" --namespace diplom-app \
+            patch deployment/diplom-app --type=strategic --patch "$deployment_patch"
+          kubectl --kubeconfig "$kubeconfig" --namespace diplom-app \
+            rollout status deployment/diplom-app --timeout=180s
+
+          app_host=$(kubectl --kubeconfig "$kubeconfig" --namespace diplom-app \
+            get ingress/diplom-app -o jsonpath='{.spec.rules[0].host}')
+          [[ -n "$app_host" ]] || {
+            echo 'Application ingress host is empty' >&2
+            exit 1
+          }
+
+          health_url="http://${app_host}/healthz"
+          root_url="http://${app_host}/"
+          for attempt in {1..12}; do
+            health_body=$(curl --fail --silent --show-error \
+              --max-time 10 "$health_url" || true)
+            page_body=$(curl --fail --silent --show-error \
+              --max-time 10 "$root_url" || true)
+            if [[ "$health_body" == 'ok' && "$page_body" == *"$GITHUB_REF_NAME"* ]]; then
+              echo "HTTP smoke-test passed: ${health_url}; version=${GITHUB_REF_NAME}"
+              exit 0
+            fi
+            if [[ "$attempt" -lt 12 ]]; then
+              echo "HTTP smoke-test attempt ${attempt}/12 failed; retrying in 5 seconds" >&2
+              sleep 5
+            fi
+          done
+
+          echo "HTTP smoke-test failed: ${health_url}" >&2
+          exit 1

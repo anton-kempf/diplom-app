@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.dockerignore
+README.md
+Makefile
+scripts
+*.log
+*.md
+.env
+.env.*
+!.env.example

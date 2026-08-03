@@ -1,0 +1,18 @@
+# Локальные настройки и секреты
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*kubeconfig*
+service-account-key.json
+authorized-key.json
+
+# Результаты инструментов
+.idea/
+.vscode/
+.DS_Store
+*.log
+coverage/
+dist/
+tmp/
